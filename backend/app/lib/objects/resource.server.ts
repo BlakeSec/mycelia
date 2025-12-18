@@ -159,6 +159,18 @@ const getHistorySchema = z.object({
   ),
 });
 
+const restoreObjectSchema = z.object({
+  action: z.literal("restore").describe(
+    "Restore an object to a previous version (creates a new version)",
+  ),
+  id: z.string().describe(
+    "MongoDB ObjectId string of the object to restore",
+  ),
+  targetVersion: z.number().int().min(1).describe(
+    "Version to restore the object state to (the restored object will get a new, incremented version)",
+  ),
+});
+
 const exploreTimeRangeSchema = z.object({
   action: z.literal("exploreTimeRange").describe(
     "Find objects that refer to a specific time range"
@@ -196,6 +208,7 @@ const objectsRequestSchema = z.discriminatedUnion("action", [
   listObjectsSchema,
   getRelationshipsSchema,
   getHistorySchema,
+  restoreObjectSchema,
   exploreTimeRangeSchema,
 ]);
 
@@ -214,6 +227,40 @@ function getNestedValue(obj: any, path: string): any {
   return current;
 }
 
+function setNestedValue(obj: any, path: string, value: any) {
+  const parts = path.split(".");
+  let current = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (current[key] === null || current[key] === undefined || typeof current[key] !== "object") {
+      current[key] = {};
+    }
+    current = current[key];
+  }
+  current[parts[parts.length - 1]] = value;
+}
+
+function unsetNestedValue(obj: any, path: string) {
+  const parts = path.split(".");
+  let current = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (current === null || current === undefined) return;
+    current = current[key];
+  }
+  if (current && typeof current === "object") {
+    delete current[parts[parts.length - 1]];
+  }
+}
+
+function cloneDeep<T>(value: T): T {
+  // Deno supports structuredClone; this preserves Dates/ObjectIds better than JSON.
+  // Fallback is best-effort.
+  // @ts-ignore - structuredClone exists at runtime
+  if (typeof structuredClone === "function") return structuredClone(value);
+  return JSON.parse(JSON.stringify(value));
+}
+
 export class ObjectsResource
   implements Resource<ObjectsRequest, ObjectsResponse> {
   code = "objects";
@@ -230,7 +277,7 @@ export class ObjectsResource
 
   private async recordHistory(
     objectId: ObjectId,
-    action: "create" | "update" | "delete",
+    action: "create" | "update" | "delete" | "restore",
     userId: string,
     version: number,
     field: string | null,
@@ -252,6 +299,69 @@ export class ObjectsResource
     } catch (error) {
       console.error("Failed to record object history:", error);
     }
+  }
+
+  private async computeObjectStateAtVersion(
+    objectId: ObjectId,
+    targetVersion: number,
+    auth: Auth,
+  ): Promise<{ state: any | null; maxVersion: number }> {
+    const mongo = await getMongoResource(auth);
+
+    // Fetch enough history to reconstruct state. If an object has more than
+    // this many versions, we should increase this or add proper pagination.
+    const history = await mongo({
+      action: "find",
+      collection: "object_history",
+      query: { objectId },
+      options: { sort: { version: 1 }, limit: 5000 },
+    });
+
+    if (!Array.isArray(history) || history.length === 0) {
+      throw new Error("No history available for this object");
+    }
+
+    const maxVersion = history.reduce((acc: number, h: any) => {
+      const v = typeof h?.version === "number" ? h.version : 0;
+      return Math.max(acc, v);
+    }, 0);
+
+    if (targetVersion > maxVersion) {
+      throw new Error(`Target version ${targetVersion} is newer than max known version ${maxVersion}`);
+    }
+
+    let state: any | null = null;
+
+    for (const entry of history) {
+      const entryVersion = typeof entry?.version === "number" ? entry.version : 0;
+      if (entryVersion > targetVersion) break;
+
+      const action = entry?.action;
+      if (action === "create") {
+        state = cloneDeep(entry.newValue ?? {});
+      } else if (action === "restore") {
+        state = cloneDeep(entry.newValue ?? {});
+      } else if (action === "update") {
+        if (!state) continue;
+        const field = entry?.field;
+        if (!field || typeof field !== "string") continue;
+        const newValue = entry?.newValue;
+        if (newValue === null || newValue === undefined) {
+          unsetNestedValue(state, field);
+        } else {
+          setNestedValue(state, field, cloneDeep(newValue));
+        }
+      } else if (action === "delete") {
+        state = null;
+      }
+    }
+
+    if (state && typeof state === "object") {
+      // Ensure the restored document always has a correct _id.
+      state._id = objectId;
+    }
+
+    return { state, maxVersion };
   }
 
   async use(input: ObjectsRequest, auth: Auth): Promise<ObjectsResponse> {
@@ -656,6 +766,109 @@ export class ObjectsResource
         }
       }
 
+      case "restore": {
+        const objectId = new ObjectId(input.id as string);
+        const targetVersion = input.targetVersion;
+
+        const current = await mongo({
+          action: "findOne",
+          collection: "objects",
+          query: { _id: objectId },
+        });
+
+        const { state: targetState, maxVersion } =
+          await this.computeObjectStateAtVersion(objectId, targetVersion, auth);
+
+        const currentVersion =
+          (current?.version ?? (maxVersion || 0)) as number;
+        const nextVersion = currentVersion + 1;
+        const now = new Date();
+
+        if (targetState === null) {
+          // Restoring to a "deleted" state means deleting the object (if present).
+          if (current) {
+            await mongo({
+              action: "deleteOne",
+              collection: "objects",
+              query: { _id: objectId },
+            });
+          }
+
+          await this.recordHistory(
+            objectId,
+            "restore",
+            auth.principal,
+            nextVersion,
+            null,
+            current ?? null,
+            null,
+          );
+
+          return { restored: false, deleted: true, version: nextVersion };
+        }
+
+        // Ensure the restored doc keeps its identity and versioning rules.
+        const createdAt =
+          targetState.createdAt ?? current?.createdAt ?? now;
+
+        const replacementDoc = {
+          ...targetState,
+          _id: objectId,
+          createdAt,
+          updatedAt: now,
+          version: nextVersion,
+        };
+
+        // Simulate "replace" semantics using $unset (top-level) + $set and upsert.
+        // This avoids requiring delete permissions and works for "undo delete".
+        const unset: Record<string, "" | 1 | true> = {};
+        if (current && typeof current === "object") {
+          for (const key of Object.keys(current)) {
+            if (key === "_id") continue;
+            if (!(key in replacementDoc)) {
+              unset[key] = "";
+            }
+          }
+        }
+
+        const updateDoc: any = {
+          $set: Object.fromEntries(
+            Object.entries(replacementDoc).filter(([k]) => k !== "_id"),
+          ),
+        };
+        if (Object.keys(unset).length > 0) {
+          updateDoc.$unset = unset;
+        }
+
+        await mongo({
+          action: "updateOne",
+          collection: "objects",
+          query: { _id: objectId },
+          update: updateDoc,
+          options: { upsert: true },
+        });
+
+        const result = await mongo({
+          action: "findOne",
+          collection: "objects",
+          query: { _id: objectId },
+        });
+
+        const { _id: _ignored, ...snapshotWithoutId } = replacementDoc as any;
+        await this.recordHistory(
+          objectId,
+          "restore",
+          auth.principal,
+          nextVersion,
+          null,
+          current ?? null,
+          // Store a snapshot (without _id is fine; compute injects it)
+          snapshotWithoutId,
+        );
+
+        return result;
+      }
+
       case "exploreTimeRange": {
         const timeRangeQuery = {
           timeRanges: {
@@ -758,6 +971,7 @@ export class ObjectsResource
       delete: ["delete"],
       getRelationships: ["read"],
       getHistory: ["read"],
+      restore: ["update"],
       exploreTimeRange: ["read"],
     };
 

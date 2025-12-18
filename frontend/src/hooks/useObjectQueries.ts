@@ -183,6 +183,40 @@ export function useDeleteObject() {
   });
 }
 
+// Restore object to a previous version (creates a new version)
+export function useRestoreObject() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({
+      id,
+      targetVersion,
+    }: {
+      id: string;
+      targetVersion: number;
+    }) => {
+      return await callResource("objects", {
+        action: "restore",
+        id,
+        targetVersion,
+      });
+    },
+    onSuccess: (result, { id }) => {
+      // Update cached object (if returned)
+      if (result && typeof result === "object" && result._id) {
+        queryClient.setQueryData(objectKeys.detail(id), result);
+      } else {
+        queryClient.invalidateQueries({ queryKey: objectKeys.detail(id) });
+      }
+
+      // Refresh history + related/list views
+      queryClient.invalidateQueries({ queryKey: objectKeys.history(id) });
+      queryClient.invalidateQueries({ queryKey: objectKeys.related(id) });
+      queryClient.invalidateQueries({ queryKey: objectKeys.lists() });
+    },
+  });
+}
+
 // Fetch object history
 export function useObjectHistory(
   id: string | ObjectId | undefined,

@@ -2,7 +2,7 @@ import { useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { History, ChevronDown, ChevronUp } from "lucide-react";
 import { SmartBackButton } from "@/components/SmartBackButton";
-import { useObject, useObjectHistory } from "@/hooks/useObjectQueries";
+import { useObject, useObjectHistory, useRestoreObject } from "@/hooks/useObjectQueries";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { formatDistanceToNow } from "date-fns";
@@ -20,7 +20,7 @@ import yaml from "yaml";
 interface HistoryEntry {
   _id: string;
   objectId: string;
-  action: "create" | "update" | "delete";
+  action: "create" | "update" | "delete" | "restore";
   timestamp: Date;
   userId: string;
   version: number;
@@ -58,6 +58,8 @@ function getActionBadgeVariant(action: string) {
       return "default";
     case "update":
       return "secondary";
+    case "restore":
+      return "outline";
     case "delete":
       return "destructive";
     default:
@@ -148,7 +150,6 @@ function getGroupedState(group: HistoryEntry[]): {
 function CodeBlock({ value, variant = "before" }: { value: any; variant?: "before" | "after" }) {
   const formatted = useMemo(() => formatValue(value), [value]);
   const isEmpty = formatted === 'null';
-  console.log("formatted", formatted);
   const isBefore = variant === "before";
   return (
     <div className={isBefore 
@@ -168,7 +169,24 @@ function CodeBlock({ value, variant = "before" }: { value: any; variant?: "befor
   );
 }
 
-function HistoryEntryCard({ entry }: { entry: HistoryEntry }) {
+function HistoryEntryCard({
+  entry,
+  onRestore,
+  isRestoreDisabled,
+  isRestoringThis,
+}: {
+  entry: HistoryEntry;
+  onRestore: (targetVersion: number) => void;
+  isRestoreDisabled: boolean;
+  isRestoringThis: boolean;
+}) {
+  const restoreTargetVersion =
+    entry.action === "delete" ? entry.version - 1 : entry.version;
+
+  const canRestore =
+    (entry.action === "create" || entry.action === "update" || entry.action === "restore") ||
+    (entry.action === "delete" && restoreTargetVersion >= 1);
+
   return (
     <Card className="p-4">
       <div className="space-y-2">
@@ -189,6 +207,25 @@ function HistoryEntryCard({ entry }: { entry: HistoryEntry }) {
                 : new Date(entry.timestamp),
             )}
           </span>
+          {canRestore && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isRestoreDisabled}
+              onClick={() => onRestore(restoreTargetVersion)}
+              title={
+                entry.action === "delete"
+                  ? `Undo delete (restore to v${restoreTargetVersion})`
+                  : `Restore object state to v${restoreTargetVersion}`
+              }
+            >
+              {isRestoringThis ? "Restoring..." : (
+                entry.action === "delete"
+                  ? `Undo delete → v${restoreTargetVersion}`
+                  : `Restore → v${restoreTargetVersion}`
+              )}
+            </Button>
+          )}
         </div>
 
           {entry.action === "create" && (
@@ -227,6 +264,23 @@ function HistoryEntryCard({ entry }: { entry: HistoryEntry }) {
             </div>
           )}
 
+          {entry.action === "restore" && (
+            <div className="grid grid-cols-2 gap-4 text-sm" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))" }}>
+              <div>
+                <div className="font-medium text-muted-foreground mb-1">
+                  Before:
+                </div>
+                <CodeBlock value={entry.oldValue} variant="before" />
+              </div>
+              <div>
+                <div className="font-medium text-muted-foreground mb-1">
+                  After:
+                </div>
+                <CodeBlock value={entry.newValue} variant="after" />
+              </div>
+            </div>
+          )}
+
           {entry.action === "delete" && (
             <div className="grid grid-cols-2 gap-4 text-sm" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))" }}>
               <div>
@@ -249,18 +303,25 @@ function HistoryEntryCard({ entry }: { entry: HistoryEntry }) {
 }
 
 function GroupedHistoryCard({ 
-  group
+  group,
+  onRestore,
+  isRestoreDisabled,
 }: { 
   group: HistoryEntry[];
+  onRestore: (targetVersion: number) => void;
+  isRestoreDisabled: boolean;
 }) {
   const [isExpanded, setIsExpanded] = useState(false);
   const { before, after, entries } = getGroupedState(group);
-  const firstEntry = entries[0];
-  const lastEntry = entries[entries.length - 1];
+  const versions = entries.map((e) => e.version);
+  const minVersion = Math.min(...versions);
+  const maxVersion = Math.max(...versions);
+  const beforeVersion = minVersion - 1;
   
-  const lastTime = lastEntry.timestamp instanceof Date
-    ? lastEntry.timestamp
-    : new Date(lastEntry.timestamp);
+  const lastEntryByTime = entries[entries.length - 1];
+  const lastTime = lastEntryByTime.timestamp instanceof Date
+    ? lastEntryByTime.timestamp
+    : new Date(lastEntryByTime.timestamp);
   
   return (
     <Card className="p-4">
@@ -271,14 +332,36 @@ function GroupedHistoryCard({
               {group.length} updates
             </Badge>
             <span className="text-sm text-muted-foreground">
-              Versions {firstEntry.version} - {lastEntry.version}
+              Versions {minVersion} - {maxVersion}
             </span>
             <span className="text-sm text-muted-foreground">
-              by {firstEntry.userId}
+              by {entries[0].userId}
             </span>
             <span className="text-xs text-muted-foreground ml-auto">
               {formatDistanceToNow(lastTime, { addSuffix: true })}
             </span>
+            <div className="flex items-center gap-2">
+              {beforeVersion >= 1 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={isRestoreDisabled}
+                  onClick={() => onRestore(beforeVersion)}
+                  title={`Restore object state to v${beforeVersion} (before these updates)`}
+                >
+                  {isRestoreDisabled ? "Restoring..." : `Restore → v${beforeVersion}`}
+                </Button>
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isRestoreDisabled}
+                onClick={() => onRestore(maxVersion)}
+                title={`Restore object state to v${maxVersion} (after these updates)`}
+              >
+                {isRestoreDisabled ? "Restoring..." : `Restore → v${maxVersion}`}
+              </Button>
+            </div>
           </div>
             
             {!isExpanded && (
@@ -320,7 +403,13 @@ function GroupedHistoryCard({
                   Individual changes:
                 </p>
                 {entries.map((entry) => (
-                  <HistoryEntryCard key={entry._id} entry={entry} />
+                  <HistoryEntryCard
+                    key={entry._id}
+                    entry={entry}
+                    onRestore={onRestore}
+                    isRestoreDisabled={isRestoreDisabled}
+                    isRestoringThis={false}
+                  />
                 ))}
               </div>
             </CollapsibleContent>
@@ -338,6 +427,8 @@ const ObjectHistoryPage = () => {
     isLoading: historyLoading,
     error: historyError,
   } = useObjectHistory(id);
+  const restoreMutation = useRestoreObject();
+  const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
   
   // Group history entries
   const groupedHistory = history ? groupHistoryEntries(history) : [];
@@ -371,6 +462,31 @@ const ObjectHistoryPage = () => {
       </div>
     );
   }
+
+  const handleRestore = async (targetVersion: number) => {
+    if (!id) return;
+    const confirmed = globalThis.confirm
+      ? globalThis.confirm(
+        `Restore object to version ${targetVersion}?\n\nThis will create a new version with the restored state.`,
+      )
+      : true;
+    if (!confirmed) return;
+
+    setRestoringVersion(targetVersion);
+    restoreMutation.mutate(
+      { id, targetVersion },
+      {
+        onSettled: () => setRestoringVersion(null),
+        onError: (err) => {
+          if (globalThis.alert) {
+            globalThis.alert(
+              `Restore failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        },
+      },
+    );
+  };
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -433,11 +549,25 @@ const ObjectHistoryPage = () => {
                     <GroupedHistoryCard
                       key={groupId}
                       group={item}
+                      onRestore={handleRestore}
+                      isRestoreDisabled={restoreMutation.isPending}
                     />
                   );
                 } else {
                   // Single entry
-                  return <HistoryEntryCard key={item._id} entry={item} />;
+                  return (
+                    <HistoryEntryCard
+                      key={item._id}
+                      entry={item}
+                      onRestore={handleRestore}
+                      isRestoreDisabled={restoreMutation.isPending}
+                      isRestoringThis={
+                        restoreMutation.isPending &&
+                        restoringVersion ===
+                          (item.action === "delete" ? item.version - 1 : item.version)
+                      }
+                    />
+                  );
                 }
               })}
               {history.length >= 50 && (

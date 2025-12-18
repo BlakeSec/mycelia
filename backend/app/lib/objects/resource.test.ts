@@ -531,6 +531,101 @@ Deno.test(
 );
 
 Deno.test(
+  "restore object to a previous version (creates a new version)",
+  withFixtures(["Admin", "Mongo"], async (admin: Auth) => {
+    const objectsResource = await getObjectsResource(admin);
+
+    const createResult = await objectsResource({
+      action: "create",
+      object: {
+        name: "Original",
+        details: "First version",
+      },
+    });
+
+    const id = createResult.insertedId.toString();
+
+    await objectsResource({
+      action: "update",
+      id,
+      version: 1,
+      field: "name",
+      value: "Updated Name",
+    });
+
+    await objectsResource({
+      action: "update",
+      id,
+      version: 2,
+      field: "details",
+      value: "Updated Details",
+    });
+
+    const restored = await objectsResource({
+      action: "restore",
+      id,
+      targetVersion: 1,
+    } as any);
+
+    expect(restored.name).toBe("Original");
+    expect(restored.details).toBe("First version");
+    expect(restored.version).toBe(4);
+
+    const history = await objectsResource({
+      action: "getHistory",
+      id,
+    });
+
+    const restoreEntry = history.find((h: any) => h.action === "restore");
+    expect(restoreEntry).toBeDefined();
+    expect(restoreEntry.version).toBe(4);
+    expect(restoreEntry.field).toBeNull();
+  }),
+);
+
+Deno.test(
+  "restore can undo delete (recreates the object with a new version)",
+  withFixtures(["Admin", "Mongo"], async (admin: Auth) => {
+    const objectsResource = await getObjectsResource(admin);
+
+    const createResult = await objectsResource({
+      action: "create",
+      object: {
+        name: "To Be Deleted",
+        details: "Keep me",
+      },
+    });
+
+    const id = createResult.insertedId.toString();
+
+    await objectsResource({
+      action: "update",
+      id,
+      version: 1,
+      field: "name",
+      value: "Updated Before Delete",
+    });
+
+    await objectsResource({
+      action: "delete",
+      id,
+    });
+
+    // Restore to the last non-deleted state (version 2).
+    const restored = await objectsResource({
+      action: "restore",
+      id,
+      targetVersion: 2,
+    } as any);
+
+    expect(restored).toBeDefined();
+    expect(restored.name).toBe("Updated Before Delete");
+    expect(restored.details).toBe("Keep me");
+    expect(restored.version).toBe(4);
+  }),
+);
+
+Deno.test(
   "list with includeRelationships performs lookups",
   withFixtures(["Admin", "Mongo"], async (admin: Auth) => {
     const objectsResource = await getObjectsResource(admin);
